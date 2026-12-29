@@ -132,24 +132,18 @@ public class MainActivity extends Activity {
         worker.execute(()->{
             List<Photo> data=new ArrayList<>();List<List<Photo>> ex=new ArrayList<>(),sim=new ArrayList<>();int fail=0;int volumeErrors=0;
             try{
+                List<String> queryErrors=new ArrayList<>();
                 for(String volume:MediaStore.getExternalVolumeNames(this)){
                     if(destroyed)return;
-                    Uri base=MediaStore.Images.Media.getContentUri(volume);
-                    String[] fields={"_id","_display_name","relative_path","_size","width","height","date_taken","date_modified"};
-                    try(Cursor c=getContentResolver().query(base,fields,"is_trashed=0 AND is_pending=0",null,"date_taken DESC")){
-                        if(c==null){volumeErrors++;continue;}
-                        while(c.moveToNext()){
-                            Photo p=new Photo();p.uri=ContentUris.withAppendedId(base,c.getLong(0));
-                            p.name=c.getString(1);if(p.name==null)p.name="Photo "+c.getLong(0);
-                            p.path=c.getString(2);if(p.path==null)p.path="";
-                            p.bytes=c.getLong(3);p.w=c.getInt(4);p.h=c.getInt(5);p.date=c.getLong(6);p.modified=c.getLong(7);
-                            String n=(p.name+" "+p.path).toLowerCase(Locale.ROOT);
-                            p.screenshot=n.contains("screenshot")||n.contains("screen_shot")||n.contains("screen shot")||n.contains("截屏")||n.contains("截图");
-                            p.small=p.w>0&&p.h>0&&(long)p.w*p.h<400000;
-                            data.add(p);
-                        }
-                    }catch(Exception e){volumeErrors++;}
+                    try{ data.addAll(readVolume(volume)); }
+                    catch(Exception e){queryErrors.add(volume+": "+e.getClass().getSimpleName()+": "+e.getMessage());}
                 }
+                if(data.isEmpty()){
+                    try{data.addAll(readVolume(MediaStore.VOLUME_EXTERNAL));}
+                    catch(Exception e){queryErrors.add("external: "+e.getClass().getSimpleName()+": "+e.getMessage());}
+                }
+                volumeErrors=queryErrors.size();
+                final String queryDetail=String.join("\n",queryErrors);
                 Map<Long,Integer> sizes=new HashMap<>();
                 for(Photo p:data)if(p.bytes>0)sizes.merge(p.bytes,1,Integer::sum);
                 Map<String,List<Photo>> identical=new HashMap<>();
@@ -159,12 +153,13 @@ public class MainActivity extends Activity {
                     try{
                         Bitmap img=ImageDecoder.decodeBitmap(ImageDecoder.createSource(getContentResolver(),p.uri),(decoder,info,src)->{
                             decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
-                            Size sz=info.getSize();double scale=Math.min(1,256.0/Math.max(sz.getWidth(),sz.getHeight()));
+                            Size sz=info.getSize();if(p.w<=0||p.h<=0){p.w=sz.getWidth();p.h=sz.getHeight();}double scale=Math.min(1,256.0/Math.max(sz.getWidth(),sz.getHeight()));
                             decoder.setTargetSize(Math.max(1,(int)(sz.getWidth()*scale)),Math.max(1,(int)(sz.getHeight()*scale)));
                         });
                         Bitmap small=Bitmap.createScaledBitmap(img,Vision.N,Vision.N,true);
                         int[] px=new int[Vision.N*Vision.N];small.getPixels(px,0,Vision.N,0,0,Vision.N,Vision.N);
                         
+                        p.small=p.w>0&&p.h>0&&(long)p.w*p.h<400000;
                         p.m=Vision.measure(px,p.w,p.h);
                         p.blur=Vision.blur(p.m);p.exposure=Vision.badExposure(p.m);
                         if(small!=img)small.recycle();img.recycle();
@@ -208,10 +203,51 @@ public class MainActivity extends Activity {
                     summary.setText(String.format(Locale.US,"%,d photos scanned  •  %s",photos.size(),human(totalBytes(photos))));
                     status.setText((fullAccess()?"Local library":"Selected photos only")+" • "+exact.size()+" exact groups • "+similar.size()+" similar groups"+(failures>0?" • "+failures+" analysis errors":"")+(volFailures>0?" • "+volFailures+" storage query errors":""));
                     refreshTabs();rebuildRows();updateSelection();
+                    if(photos.isEmpty()&&!queryDetail.isEmpty())notice("Photo library query failed",queryDetail+"\n\nCheck that PhotoSift has full Photos and videos permission.");
                 });
             }catch(Exception e){runOnUiThread(()->{if(!destroyed){scanning=false;scanButton.setEnabled(true);restoreButton.setEnabled(true);summary.setText("Scan interrupted");status.setText(e.getClass().getSimpleName()+": "+e.getMessage());updateSelection();}});}
         });
     }
+    List<Photo> readVolume(String volume) throws Exception {
+        Uri base=MediaStore.Images.Media.getContentUri(volume);
+        String[] projection={MediaStore.MediaColumns._ID,MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.RELATIVE_PATH,MediaStore.MediaColumns.SIZE,MediaStore.MediaColumns.WIDTH,
+            MediaStore.MediaColumns.HEIGHT,MediaStore.Images.ImageColumns.DATE_TAKEN,
+            MediaStore.MediaColumns.DATE_MODIFIED,MediaStore.MediaColumns.VOLUME_NAME};
+        Cursor cursor;
+        try{
+            cursor=getContentResolver().query(base,projection,null,null,null);
+        }catch(Exception first){
+            cursor=getContentResolver().query(base,null,null,null,null);
+        }
+        if(cursor==null)throw new IOException("MediaStore returned no cursor");
+        List<Photo> result=new ArrayList<>();
+        try(Cursor c=cursor){
+            int id=c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID);
+            while(c.moveToNext()){
+                if(destroyed)break;
+                Photo p=new Photo();
+                String actual=textColumn(c,MediaStore.MediaColumns.VOLUME_NAME);
+                Uri collection=actual.isEmpty()?base:MediaStore.Images.Media.getContentUri(actual);
+                p.uri=ContentUris.withAppendedId(collection,c.getLong(id));
+                p.name=textColumn(c,MediaStore.MediaColumns.DISPLAY_NAME);
+                if(p.name.isEmpty())p.name="Photo "+c.getLong(id);
+                p.path=textColumn(c,MediaStore.MediaColumns.RELATIVE_PATH);
+                p.bytes=numberColumn(c,MediaStore.MediaColumns.SIZE);
+                p.w=(int)numberColumn(c,MediaStore.MediaColumns.WIDTH);
+                p.h=(int)numberColumn(c,MediaStore.MediaColumns.HEIGHT);
+                p.date=numberColumn(c,MediaStore.Images.ImageColumns.DATE_TAKEN);
+                p.modified=numberColumn(c,MediaStore.MediaColumns.DATE_MODIFIED);
+                String n=(p.name+" "+p.path).toLowerCase(Locale.ROOT);
+                p.screenshot=n.contains("screenshot")||n.contains("screen_shot")||n.contains("screen shot")||n.contains("截屏")||n.contains("截图");
+                p.small=p.w>0&&p.h>0&&(long)p.w*p.h<400000;
+                result.add(p);
+            }
+        }
+        return result;
+    }
+    static String textColumn(Cursor c,String name){int i=c.getColumnIndex(name);return i<0||c.isNull(i)?"":c.getString(i);}
+    static long numberColumn(Cursor c,String name){int i=c.getColumnIndex(name);return i<0||c.isNull(i)?0:c.getLong(i);}
     String sha256(Uri uri)throws Exception{
         MessageDigest md=MessageDigest.getInstance("SHA-256");
         try(InputStream in=getContentResolver().openInputStream(uri)){
@@ -282,8 +318,8 @@ public class MainActivity extends Activity {
             .setNegativeButton("Cancel",null).setPositiveButton("Continue",(d,w)->{
                 ArrayList<Uri> uris=new ArrayList<>();
                 for(Photo p:picked){
-                    try(Cursor c=getContentResolver().query(p.uri,new String[]{"_size","date_modified","is_trashed"},null,null,null)){
-                        if(c==null||!c.moveToFirst()||c.getLong(0)!=p.bytes||c.getLong(1)!=p.modified||c.getInt(2)!=0){
+                    try(Cursor c=getContentResolver().query(p.uri,new String[]{"_size","date_modified"},null,null,null)){
+                        if(c==null||!c.moveToFirst()||c.getLong(0)!=p.bytes||c.getLong(1)!=p.modified){
                             notice("Library changed","Rescan before moving any files.");return;
                         }
                     }catch(Exception e){notice("Photo unavailable","Rescan before moving any files.");return;}
